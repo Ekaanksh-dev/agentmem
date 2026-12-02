@@ -1,3 +1,4 @@
 .agentmem/
 __pycache__/
 .venv/
+.env

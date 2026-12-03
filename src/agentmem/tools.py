@@ -13,16 +13,16 @@ def _module_of(path: str) -> str:
 def _is_fresh(row) -> bool:
     return row["summary_hash"] == row["hash"]
 
-
 def get_overview(conn) -> str:
-    """Short map of the whole project. The AI calls this first."""
+    """The project brief plus a short map. The AI calls this first."""
     db.log_metric(conn, "tool_call", "get_overview")
     files = conn.execute(
-        "SELECT path, language, hash, summary_hash FROM files"
+        "SELECT path, language, hash, summary, summary_hash FROM files"
     ).fetchall()
     if not files:
         return "Memory is empty. Call refresh() first."
 
+    project = db.get_project(conn)
     langs = Counter(f["language"] for f in files)
     modules = Counter(_module_of(f["path"]) for f in files)
     stale = sum(1 for f in files if not _is_fresh(f))
@@ -30,7 +30,12 @@ def get_overview(conn) -> str:
         "SELECT file, summary, time FROM changes ORDER BY id DESC LIMIT 5"
     ).fetchall()
 
-    lines = [
+    lines = []
+    if project and project["summary"]:
+        lines += ["Project brief:", project["summary"], ""]
+    else:
+        lines.append("No project brief yet. Call refresh() to build it.")
+    lines += [
         f"{len(files)} files. Languages: "
         + ", ".join(f"{l} ({n})" for l, n in langs.most_common(5)),
         "Modules (folder: file count):",
@@ -43,7 +48,6 @@ def get_overview(conn) -> str:
         lines += [f"  {c['time'][:16]} {c['file']}: {c['summary']}" for c in recent]
     lines.append("Next step: call get_module(name) for the folder you need.")
     return "\n".join(lines)
-
 
 def get_module(conn, name: str) -> str:
     """Files and summaries for one folder (or one file path)."""
@@ -131,9 +135,8 @@ def record_change(conn, root: str, file: str, summary: str,
                    scanner.detect_language(full), full.stat().st_size)
     return f"Recorded change to {rel}."
 
-
-def refresh(conn, root: str, summarize: bool = True) -> str:
-    """Re-scan the project and re-summarize only what changed."""
+def refresh(conn, root: str, summarize: bool = True, force: bool = False) -> str:
+    """Re-scan, re-summarize only changed files, then update the brief if needed."""
     db.log_metric(conn, "tool_call", "refresh")
     s = scanner.sync(conn, root)
     msg = (f"Scan: {s['added']} added, {s['changed']} changed, "
@@ -144,4 +147,13 @@ def refresh(conn, root: str, summarize: bool = True) -> str:
         if r["failed"]:
             msg += f", {r['failed']} failed: {r['first_error']}"
         msg += "."
+        p = summarizer.summarize_project(conn, root, force=force)
+        if p["status"] == "written":
+            msg += f" Project brief rewritten ({p['mode']})."
+        elif p["status"] == "failed":
+            msg += f" Project brief failed: {p['error']}."
+        elif p["status"] == "unchanged":
+            msg += " Project brief unchanged."
+        else:
+            msg += f" Project brief skipped: {p['reason']}."
     return msg

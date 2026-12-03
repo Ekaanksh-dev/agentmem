@@ -47,6 +47,11 @@ CREATE TABLE IF NOT EXISTS metrics (
     time   TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_changes_session ON changes(session);
 CREATE INDEX IF NOT EXISTS idx_changes_file ON changes(file);
 """
@@ -151,5 +156,39 @@ def log_metric(conn, event, detail=""):
     conn.execute(
         "INSERT INTO metrics (event, detail, time) VALUES (?,?,?)",
         (event, detail, now()),
+    )
+    conn.commit()
+# ---------- project brief ----------
+
+def get_meta(conn, key):
+    row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else None
+
+
+def set_meta(conn, key, value):
+    conn.execute(
+        """
+        INSERT INTO meta (key, value) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        """,
+        (key, value),
+    )
+    conn.commit()
+
+
+def get_project(conn):
+    return conn.execute("SELECT * FROM project WHERE id = 1").fetchone()
+
+
+def set_project(conn, name, summary):
+    conn.execute(
+        """
+        INSERT INTO project (id, name, summary, updated_at) VALUES (1, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            summary = excluded.summary,
+            updated_at = excluded.updated_at
+        """,
+        (name, summary, now()),
     )
     conn.commit()

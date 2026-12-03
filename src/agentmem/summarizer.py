@@ -1,5 +1,6 @@
 import ast
 import os
+import hashlib
 from pathlib import Path
 
 from . import db
@@ -97,3 +98,78 @@ def summarize_stale(conn, root: str, limit: int | None = None) -> dict:
         "mode": "gemini" if client else "fallback",
         "first_error": errors[0] if errors else None,
     }
+
+MAX_DIGEST = 30000 
+
+PROJECT_PROMPT = """You are writing the single project brief that other AI coding
+agents will read INSTEAD of exploring the code. Use the file summaries below.
+Write at most 200 words as short plain paragraphs, covering:
+- what the project does
+- tech stack
+- how it is organised (main folders and their roles)
+- entry points and the main flow
+- anything an agent must be careful about
+No preamble, no markdown headings.
+
+Project: {name}
+
+File summaries:
+{digest}
+"""
+
+
+def _basis(rows) -> str:
+    """Fingerprint of all file summaries. Same fingerprint = brief is current."""
+    h = hashlib.sha256()
+    for r in rows:
+        h.update(f"{r['path']}\0{r['summary']}\n".encode())
+    return h.hexdigest()
+
+
+def fallback_project(rows) -> str:
+    """No-LLM brief for testing: just lists folders and their files."""
+    mods = {}
+    for r in rows:
+        folder, _, name = r["path"].rpartition("/")
+        mods.setdefault(folder or "(root)", []).append(name)
+    parts = [f"{len(rows)} summarized files."]
+    for folder, names in sorted(mods.items()):
+        parts.append(f"{folder}: {', '.join(names[:6])}.")
+    return " ".join(parts)
+
+
+def summarize_project(conn, root: str, force: bool = False) -> dict:
+    """Write ONE project brief from the file summaries. Reads no source files."""
+    rows = conn.execute(
+        "SELECT path, summary FROM files WHERE summary IS NOT NULL ORDER BY path"
+    ).fetchall()
+    if not rows:
+        return {"status": "skipped", "reason": "no file summaries yet"}
+
+    client = get_client()
+    mode = "gemini" if client else "fallback"
+    basis = _basis(rows)
+
+    if (not force
+            and db.get_meta(conn, "project_basis") == basis
+            and db.get_meta(conn, "project_mode") == mode):
+        return {"status": "unchanged"}
+
+    name = Path(root).resolve().name
+    if client:
+        digest = "\n".join(f"{r['path']}: {r['summary'][:200]}" for r in rows)
+        try:
+            response = client.models.generate_content(
+                model=MODEL,
+                contents=PROJECT_PROMPT.format(name=name, digest=digest[:MAX_DIGEST]),
+            )
+            text = response.text.strip()
+        except Exception as e:
+            return {"status": "failed", "error": f"{type(e).__name__}: {e}"}
+    else:
+        text = fallback_project(rows)
+
+    db.set_project(conn, name, text)
+    db.set_meta(conn, "project_basis", basis)
+    db.set_meta(conn, "project_mode", mode)
+    return {"status": "written", "mode": mode}

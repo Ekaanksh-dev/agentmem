@@ -5,7 +5,7 @@ from pathlib import Path
 
 from . import db
 
-MODEL = os.environ.get("AGENTMEM_MODEL", "gemini-2.5-flash")
+MODEL = os.environ.get("AGENTMEM_MODEL", "gemini-3.5-flash-lite")
 MAX_CHARS = 12000  # only send the first ~12k characters of a file to the LLM
 
 PROMPT = """You are documenting a codebase for another AI agent.

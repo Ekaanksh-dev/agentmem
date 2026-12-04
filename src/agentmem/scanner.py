@@ -9,6 +9,8 @@ IGNORE_DIRS = {
     "dist", "build", ".idea", ".vscode", ".next", "target",
 }
 
+IGNORE_FILES = {".gitignore", "package-lock.json", "yarn.lock", "poetry.lock"}
+
 MAX_FILE_SIZE = 1_000_000  # skip files over ~1 MB
 
 LANGUAGES = {
@@ -48,9 +50,12 @@ def scan_project(root: str) -> list[dict]:
 
     for dirpath, dirnames, filenames in os.walk(root_path):
         # edit the list in place so os.walk skips ignored folders entirely
-        dirnames[:] = [d for d in dirnames if d not in IGNORE_DIRS]
-
+        dirnames[:] = [d for d in dirnames
+               if d not in IGNORE_DIRS and not d.endswith(".egg-info")]
+        
         for name in filenames:
+            if name in IGNORE_FILES or name == ".env" or name.startswith(".env."):
+                continue
             full = Path(dirpath) / name
             try:
                 size = full.stat().st_size

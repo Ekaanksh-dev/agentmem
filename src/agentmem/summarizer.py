@@ -1,6 +1,7 @@
 import ast
-import os
 import hashlib
+import os
+import time
 from pathlib import Path
 
 from . import db
@@ -9,9 +10,10 @@ MODEL = os.environ.get("AGENTMEM_MODEL", "gemini-3.5-flash-lite")
 MAX_CHARS = 12000  # only send the first ~12k characters of a file to the LLM
 
 PROMPT = """You are documenting a codebase for another AI agent.
-Write a summary of this file in 1-2 sentences (max 40 words).
+Write a summary of this file in 1-2 sentences (max 50 words).
 Say what the file does and name its key functions or classes.
-No preamble, no markdown.
+Then name the other project files it imports from or calls, if any.
+State only what the code shows. No preamble, no markdown.
 
 File: {path}
 Language: {language}
@@ -28,15 +30,25 @@ def get_client():
     from google import genai
     return genai.Client(api_key=key)
 
+def _generate(client, prompt, tries=4):
+    """Call Gemini, retrying temporary errors (503/429) with a growing pause."""
+    for i in range(tries):
+        try:
+            return client.models.generate_content(
+                model=MODEL, contents=prompt
+            ).text.strip()
+        except Exception as e:
+            temporary = any(c in str(e) for c in
+                            ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED"))
+            if not temporary or i == tries - 1:
+                raise
+            time.sleep(2 * 2 ** i)
+
 
 def llm_summary(client, path, language, content) -> str:
-    response = client.models.generate_content(
-        model=MODEL,
-        contents=PROMPT.format(
-            path=path, language=language, content=content[:MAX_CHARS]
-        ),
-    )
-    return response.text.strip()
+    return _generate(client, PROMPT.format(
+        path=path, language=language, content=content[:MAX_CHARS]))
+      
 
 
 def fallback_summary(path, language, content) -> str:
@@ -109,6 +121,8 @@ Write at most 200 words as short plain paragraphs, covering:
 - how it is organised (main folders and their roles)
 - entry points and the main flow
 - anything an agent must be careful about
+-Use only facts stated in the file summaries. Do not guess how files call
+ each other. If the flow is unclear, say so. Do not invent warnings.
 No preamble, no markdown headings.
 
 Project: {name}
@@ -159,11 +173,8 @@ def summarize_project(conn, root: str, force: bool = False) -> dict:
     if client:
         digest = "\n".join(f"{r['path']}: {r['summary'][:200]}" for r in rows)
         try:
-            response = client.models.generate_content(
-                model=MODEL,
-                contents=PROJECT_PROMPT.format(name=name, digest=digest[:MAX_DIGEST]),
-            )
-            text = response.text.strip()
+            text = _generate(client, PROJECT_PROMPT.format(
+                name=name, digest=digest[:MAX_DIGEST]))
         except Exception as e:
             return {"status": "failed", "error": f"{type(e).__name__}: {e}"}
     else:

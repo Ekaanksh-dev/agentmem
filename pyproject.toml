@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "agentmem"
 version = "0.1.0"
 requires-python = ">=3.10"
-dependencies = ["mcp", "google-genai"]
+dependencies = ["mcp>=1.2,<2", "google-genai"]
 
 [project.scripts]
 agentmem = "agentmem.cli:main"

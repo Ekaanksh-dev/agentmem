@@ -8,7 +8,6 @@ src/agentmem/scanner.py
 src/agentmem/server.py
 src/agentmem/summarizer.py
 src/agentmem/tools.py
-src/agentmem/try_server.py
 src/agentmem.egg-info/PKG-INFO
 src/agentmem.egg-info/SOURCES.txt
 src/agentmem.egg-info/dependency_links.txt
@@ -16,4 +15,5 @@ src/agentmem.egg-info/entry_points.txt
 src/agentmem.egg-info/requires.txt
 src/agentmem.egg-info/top_level.txt
 tests/test_db.py
+tests/test_hook.py
 tests/test_scanner.py

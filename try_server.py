@@ -6,7 +6,7 @@ async def main():
     params = StdioServerParameters(
         command=".venv/bin/python",
         args=["-m", "agentmem.server"],
-        env={**os.environ, "PYTHONPATH": "src", "AGENTMEM_ROOT": "."},
+        env={**os.environ, "PYTHONPATH": "src", "AGENTMEM_ROOT": os.path.expanduser("~/test-project")},
     )
     async with stdio_client(params) as (r, w):
         async with ClientSession(r, w) as s:

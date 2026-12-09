@@ -7,13 +7,12 @@ from pathlib import Path
 from . import db
 
 MODEL = os.environ.get("AGENTMEM_MODEL", "gemini-3.5-flash-lite")
-MAX_CHARS = 12000  # only send the first ~12k characters of a file to the LLM
+MAX_CHARS = 12000  
 
 PROMPT = """You are documenting a codebase for another AI agent.
-Write a summary of this file in 1-2 sentences (max 50 words).
+Write a summary of this file in 1-2 sentences (max 40 words).
 Say what the file does and name its key functions or classes.
-Then name the other project files it imports from or calls, if any.
-State only what the code shows. No preamble, no markdown.
+No preamble, no markdown.
 
 File: {path}
 Language: {language}
@@ -38,7 +37,7 @@ def _generate(client, prompt, tries=4):
                 model=MODEL, contents=prompt
             ).text.strip()
         except Exception as e:
-            temporary = any(c in str(e) for c in
+            temporary = any(c in str(e) for c in# only send the first ~12k characters of a file to the LLM
                             ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED"))
             if not temporary or i == tries - 1:
                 raise
@@ -114,23 +113,22 @@ def summarize_stale(conn, root: str, limit: int | None = None) -> dict:
 MAX_DIGEST = 30000 
 
 PROJECT_PROMPT = """You are writing the single project brief that other AI coding
-agents will read INSTEAD of exploring the code. Use the file summaries below.
-Write at most 200 words as short plain paragraphs, covering:
+agents will read INSTEAD of exploring the code. Use only the facts below.
+Write at most 150 words as short plain paragraphs covering:
 - what the project does
-- tech stack
-- how it is organised (main folders and their roles)
-- entry points and the main flow
-- anything an agent must be careful about
--Use only facts stated in the file summaries. Do not guess how files call
- each other. If the flow is unclear, say so. Do not invent warnings.
+- tech stack (infer it from the languages and the file summaries)
+- main folders and what each is for
+- entry points and how the main pieces connect
+Rules: state only what is known. If something is unknown, leave it out and
+never write that it is unknown or unclear. Do not give advice or warnings.
 No preamble, no markdown headings.
 
 Project: {name}
+Languages: {languages}
 
 File summaries:
 {digest}
 """
-
 
 def _basis(rows) -> str:
     """Fingerprint of all file summaries. Same fingerprint = brief is current."""
@@ -169,12 +167,23 @@ def summarize_project(conn, root: str, force: bool = False) -> dict:
             and db.get_meta(conn, "project_mode") == mode):
         return {"status": "unchanged"}
 
+    langs = conn.execute(
+        "SELECT language, COUNT(*) AS n FROM files GROUP BY language ORDER BY n DESC"
+    ).fetchall()
+    languages = ", ".join(f"{r['language']} ({r['n']})" for r in langs)
+
+
     name = Path(root).resolve().name
     if client:
         digest = "\n".join(f"{r['path']}: {r['summary'][:200]}" for r in rows)
         try:
-            text = _generate(client, PROJECT_PROMPT.format(
-                name=name, digest=digest[:MAX_DIGEST]))
+            response = client.models.generate_content(
+                model=MODEL,
+                contents=PROJECT_PROMPT.format(
+                    name=name, languages=languages, digest=digest[:MAX_DIGEST]
+                ),
+            )
+            text = response.text.strip()
         except Exception as e:
             return {"status": "failed", "error": f"{type(e).__name__}: {e}"}
     else:

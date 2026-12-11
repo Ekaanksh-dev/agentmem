@@ -17,6 +17,7 @@ CASES = [
     ("Glob", {"pattern": "**/*.py", "path": "src/agentmem"}, 0),
     ("Grep", {"pattern": "foo", "path": "src/agentmem"}, 0),
     ("Read", {"file_path": "src/agentmem/db.py"}, 0),
+    ("Read", {"file_path": "src"}, 2),
 ]
 
 for tool, inp, want in CASES:

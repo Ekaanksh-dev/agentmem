@@ -1,13 +1,15 @@
 import ast
 import hashlib
 import os
+import re
 import time
 from pathlib import Path
 
 from . import db
 
-MODEL = os.environ.get("AGENTMEM_MODEL", "gemini-3.5-flash-lite")
-MAX_CHARS = 12000  
+MODEL = os.environ.get("AGENTMEM_MODEL", "gemini-2.5-flash")
+MAX_CHARS = 12000   # only send the first ~12k characters of a file to the LLM
+MAX_DIGEST = 30000  # cap on how much summary text goes into the brief prompt
 
 PROMPT = """You are documenting a codebase for another AI agent.
 Write a summary of this file in 1-2 sentences (max 40 words).
@@ -20,6 +22,22 @@ Language: {language}
 {content}
 """
 
+PROJECT_PROMPT = """You are writing the single project brief that other AI coding
+agents will read INSTEAD of exploring the code. Use the file summaries below.
+Write at most 200 words as short plain paragraphs, covering:
+- what the project does
+- tech stack
+- how it is organised (main folders and their roles)
+- entry points and the main flow
+- anything an agent must be careful about
+No preamble, no markdown headings.
+
+Project: {name}
+
+File summaries:
+{digest}
+"""
+
 
 def get_client():
     """Return a Gemini client, or None if no API key is set."""
@@ -29,25 +47,26 @@ def get_client():
     from google import genai
     return genai.Client(api_key=key)
 
-def _generate(client, prompt, tries=4):
-    """Call Gemini, retrying temporary errors (503/429) with a growing pause."""
-    for i in range(tries):
+
+def _generate(client, prompt: str) -> str:
+    """Call Gemini, retrying on rate limits (429) and overload (503)."""
+    for attempt in range(4):
         try:
-            return client.models.generate_content(
-                model=MODEL, contents=prompt
-            ).text.strip()
+            response = client.models.generate_content(model=MODEL, contents=prompt)
+            return response.text.strip()
         except Exception as e:
-            temporary = any(c in str(e) for c in# only send the first ~12k characters of a file to the LLM
-                            ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED"))
-            if not temporary or i == tries - 1:
+            msg = str(e)
+            retryable = "429" in msg or "503" in msg
+            if not retryable or attempt == 3:
                 raise
-            time.sleep(2 * 2 ** i)
+            m = re.search(r"retry in (\d+)", msg)  # Google says how long to wait
+            wait = int(m.group(1)) + 1 if m else 5 * (attempt + 1)
+            time.sleep(min(wait, 60))
 
 
 def llm_summary(client, path, language, content) -> str:
     return _generate(client, PROMPT.format(
         path=path, language=language, content=content[:MAX_CHARS]))
-      
 
 
 def fallback_summary(path, language, content) -> str:
@@ -73,6 +92,7 @@ def fallback_summary(path, language, content) -> str:
     lines = [l.strip() for l in content.splitlines() if l.strip()]
     preview = " | ".join(lines[:3])[:150]
     return f"{language} file. Starts with: {preview}" if preview else f"Empty {language} file."
+
 
 def summarize_stale(conn, root: str, limit: int | None = None) -> dict:
     """Summarize only the files whose summary is missing or outdated."""
@@ -110,25 +130,6 @@ def summarize_stale(conn, root: str, limit: int | None = None) -> dict:
         "first_error": errors[0] if errors else None,
     }
 
-MAX_DIGEST = 30000 
-
-PROJECT_PROMPT = """You are writing the single project brief that other AI coding
-agents will read INSTEAD of exploring the code. Use only the facts below.
-Write at most 150 words as short plain paragraphs covering:
-- what the project does
-- tech stack (infer it from the languages and the file summaries)
-- main folders and what each is for
-- entry points and how the main pieces connect
-Rules: state only what is known. If something is unknown, leave it out and
-never write that it is unknown or unclear. Do not give advice or warnings.
-No preamble, no markdown headings.
-
-Project: {name}
-Languages: {languages}
-
-File summaries:
-{digest}
-"""
 
 def _basis(rows) -> str:
     """Fingerprint of all file summaries. Same fingerprint = brief is current."""
@@ -162,28 +163,22 @@ def summarize_project(conn, root: str, force: bool = False) -> dict:
     mode = "gemini" if client else "fallback"
     basis = _basis(rows)
 
+    if (mode == "fallback" and not force
+            and db.get_meta(conn, "project_mode") == "gemini"):
+        return {"status": "skipped",
+                "reason": "no API key, keeping the existing Gemini brief"}
+
     if (not force
             and db.get_meta(conn, "project_basis") == basis
             and db.get_meta(conn, "project_mode") == mode):
         return {"status": "unchanged"}
 
-    langs = conn.execute(
-        "SELECT language, COUNT(*) AS n FROM files GROUP BY language ORDER BY n DESC"
-    ).fetchall()
-    languages = ", ".join(f"{r['language']} ({r['n']})" for r in langs)
-
-
     name = Path(root).resolve().name
     if client:
         digest = "\n".join(f"{r['path']}: {r['summary'][:200]}" for r in rows)
         try:
-            response = client.models.generate_content(
-                model=MODEL,
-                contents=PROJECT_PROMPT.format(
-                    name=name, languages=languages, digest=digest[:MAX_DIGEST]
-                ),
-            )
-            text = response.text.strip()
+            text = _generate(client, PROJECT_PROMPT.format(
+                name=name, digest=digest[:MAX_DIGEST]))
         except Exception as e:
             return {"status": "failed", "error": f"{type(e).__name__}: {e}"}
     else:

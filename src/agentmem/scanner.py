@@ -6,10 +6,11 @@ from . import db
 
 IGNORE_DIRS = {
     ".git", ".agentmem", "node_modules", "__pycache__", ".venv", "venv",
-    "dist", "build", ".idea", ".vscode", ".next", "target",
+    "dist", "build", ".idea", ".vscode", ".next", "target",".claude", ".claude.off"
 }
 
-IGNORE_FILES = {".gitignore", "package-lock.json", "yarn.lock", "poetry.lock"}
+IGNORE_FILES = {".gitignore", "package-lock.json", "yarn.lock", "poetry.lock",
+                "CLAUDE.md", "AGENTS.md", "CLAUDE.md.off"}
 
 MAX_FILE_SIZE = 1_000_000  # skip files over ~1 MB
 

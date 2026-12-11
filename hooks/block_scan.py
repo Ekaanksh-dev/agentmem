@@ -11,12 +11,13 @@ from agentmem import db
 MEMORY_DIR = ".agentmem"
 REDIRECT = "Call get_overview() or get_module(name) instead."
 
-
 def deny(conn, message, detail):
+    if os.environ.get("AGENTMEM_LOG_ONLY"):
+        db.log_metric(conn, "scan_would_block", detail[:200])
+        return  
     db.log_metric(conn, "scan_blocked", detail[:200])
     print(f"Blocked: {message} {REDIRECT}", file=sys.stderr)
     sys.exit(2)
-
 
 def is_root(path, root):
     if not path:
@@ -72,7 +73,10 @@ def check(conn, root, tool, inp):
             deny(conn, "the memory database is managed by the agentmem server.",
                  f"{tool}:{target}")
         if tool == "Read":
-            db.log_metric(conn, "file_read", rel(target, root))
+           if (root / target).resolve().is_dir():
+                deny(conn, "reading a directory lists it.", f"Read:{target}")
+                return
+           db.log_metric(conn, "file_read", rel(target, root))
     elif tool == "Glob":
         if inp.get("pattern", "").startswith("**") and is_root(inp.get("path"), root):
             deny(conn, "whole-project glob.", f"Glob:{inp.get('pattern')}")

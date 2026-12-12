@@ -7,7 +7,7 @@ from pathlib import Path
 
 from . import db
 
-MODEL = os.environ.get("AGENTMEM_MODEL", "gemini-2.5-flash")
+MODEL = os.environ.get("AGENTMEM_MODEL", "gemini-3.5-flash-lite")
 MAX_CHARS = 12000   # only send the first ~12k characters of a file to the LLM
 MAX_DIGEST = 30000  # cap on how much summary text goes into the brief prompt
 
@@ -138,36 +138,30 @@ def _basis(rows) -> str:
         h.update(f"{r['path']}\0{r['summary']}\n".encode())
     return h.hexdigest()
 
-
 def fallback_project(rows) -> str:
-    """No-LLM brief for testing: just lists folders and their files."""
-    mods = {}
+    parts = [f"{len(rows)} modules."]
     for r in rows:
-        folder, _, name = r["path"].rpartition("/")
-        mods.setdefault(folder or "(root)", []).append(name)
-    parts = [f"{len(rows)} summarized files."]
-    for folder, names in sorted(mods.items()):
-        parts.append(f"{folder}: {', '.join(names[:6])}.")
+        parts.append(f"{r['name']}: {r['summary'][:80]}")
     return " ".join(parts)
 
 
 def summarize_project(conn, root: str, force: bool = False) -> dict:
-    """Write ONE project brief from the file summaries. Reads no source files."""
-    rows = conn.execute(
-        "SELECT path, summary FROM files WHERE summary IS NOT NULL ORDER BY path"
-    ).fetchall()
+    """Write ONE project brief from the module summaries. Reads no source files."""
+    rows = db.get_modules(conn)
     if not rows:
-        return {"status": "skipped", "reason": "no file summaries yet"}
+        return {"status": "skipped", "reason": "no module summaries yet"}
 
     client = get_client()
     mode = "gemini" if client else "fallback"
-    basis = _basis(rows)
+    h = hashlib.sha256()
+    for r in rows:
+        h.update(f"{r['name']}\0{r['summary']}\n".encode())
+    basis = h.hexdigest()
 
     if (mode == "fallback" and not force
             and db.get_meta(conn, "project_mode") == "gemini"):
         return {"status": "skipped",
                 "reason": "no API key, keeping the existing Gemini brief"}
-
     if (not force
             and db.get_meta(conn, "project_basis") == basis
             and db.get_meta(conn, "project_mode") == mode):
@@ -175,7 +169,7 @@ def summarize_project(conn, root: str, force: bool = False) -> dict:
 
     name = Path(root).resolve().name
     if client:
-        digest = "\n".join(f"{r['path']}: {r['summary'][:200]}" for r in rows)
+        digest = "\n".join(f"{r['name']}: {r['summary']}" for r in rows)
         try:
             text = _generate(client, PROJECT_PROMPT.format(
                 name=name, digest=digest[:MAX_DIGEST]))
@@ -188,3 +182,66 @@ def summarize_project(conn, root: str, force: bool = False) -> dict:
     db.set_meta(conn, "project_basis", basis)
     db.set_meta(conn, "project_mode", mode)
     return {"status": "written", "mode": mode}
+
+MODULE_PROMPT = """You are documenting one module (a folder) of a codebase
+for other AI agents. Write at most 60 words: what this module is responsible
+for, its key files and functions, and how it connects to other parts.
+No preamble, no markdown.
+
+Module: {name}
+
+File summaries:
+{digest}
+"""
+
+
+def _module_of(path: str) -> str:
+    return path.rpartition("/")[0] or "(root)"
+
+
+def fallback_module(rows) -> str:
+    names = [r["path"].rpartition("/")[2] for r in rows[:10]]
+    return "Files: " + ", ".join(names) + "."
+
+
+def summarize_modules(conn, force: bool = False) -> dict:
+    """Rewrite a module summary ONLY if one of its file summaries changed."""
+    rows = conn.execute(
+        "SELECT path, summary FROM files WHERE summary IS NOT NULL ORDER BY path"
+    ).fetchall()
+    groups = {}
+    for r in rows:
+        groups.setdefault(_module_of(r["path"]), []).append(r)
+
+    client = get_client()
+    mode = "gemini" if client else "fallback"
+    rewritten, failed = [], []
+
+    for name, members in groups.items():
+        basis = _basis(members)
+        old_mode = db.get_meta(conn, f"module_mode:{name}")
+        same = db.get_meta(conn, f"module_basis:{name}") == basis
+        if not force and mode == "fallback" and old_mode == "gemini":
+            continue  # never overwrite a Gemini summary with a fallback one
+        if not force and same and old_mode == mode:
+            continue  # nothing changed in this module: no LLM call
+
+        if client:
+            digest = "\n".join(f"{r['path']}: {r['summary'][:200]}" for r in members)
+            try:
+                text = _generate(client, MODULE_PROMPT.format(
+                    name=name, digest=digest[:MAX_DIGEST]))
+            except Exception as e:
+                failed.append(f"{name}: {type(e).__name__}")
+                continue  # stays stale, retried on the next run
+        else:
+            text = fallback_module(members)
+
+        db.set_module(conn, name, text, ",".join(r["path"] for r in members))
+        db.set_meta(conn, f"module_basis:{name}", basis)
+        db.set_meta(conn, f"module_mode:{name}", mode)
+        rewritten.append(name)
+
+    removed = db.delete_modules_except(conn, set(groups))
+    return {"rewritten": rewritten, "failed": failed,
+            "removed": removed, "mode": mode}

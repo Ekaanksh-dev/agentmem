@@ -192,3 +192,30 @@ def set_project(conn, name, summary):
         (name, summary, now()),
     )
     conn.commit()
+
+# ---------- module summaries ----------
+
+def get_modules(conn):
+    return conn.execute("SELECT name, summary FROM modules ORDER BY name").fetchall()
+
+
+def set_module(conn, name, summary, files):
+    conn.execute(
+        """
+        INSERT INTO modules (name, summary, files) VALUES (?, ?, ?)
+        ON CONFLICT(name) DO UPDATE SET
+            summary = excluded.summary, files = excluded.files
+        """,
+        (name, summary, files),
+    )
+    conn.commit()
+
+
+def delete_modules_except(conn, names: set) -> int:
+    """Drop modules whose folder no longer exists."""
+    known = {r["name"] for r in conn.execute("SELECT name FROM modules")}
+    gone = known - names
+    for n in gone:
+        conn.execute("DELETE FROM modules WHERE name = ?", (n,))
+    conn.commit()
+    return len(gone)

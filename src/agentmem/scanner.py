@@ -5,8 +5,9 @@ from pathlib import Path
 from . import db
 
 IGNORE_DIRS = {
-    ".git", ".agentmem", "node_modules", "__pycache__", ".venv", "venv",
-    "dist", "build", ".idea", ".vscode", ".next", "target",".claude", ".claude.off"
+    ".git", ".agentmem", ".claude", ".claude.off", "node_modules", "__pycache__",
+    ".venv", "venv", "dist", "build", ".idea", ".vscode", ".next", "target",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox",
 }
 
 IGNORE_FILES = {".gitignore", "package-lock.json", "yarn.lock", "poetry.lock",

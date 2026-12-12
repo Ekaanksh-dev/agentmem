@@ -35,12 +35,14 @@ def get_overview(conn) -> str:
         lines += ["Project brief:", project["summary"], ""]
     else:
         lines.append("No project brief yet. Call refresh() to build it.")
-    lines += [
+    lines.append(
         f"{len(files)} files. Languages: "
         + ", ".join(f"{l} ({n})" for l, n in langs.most_common(5)),
-        "Modules (folder: file count):",
-    ]
-    lines += [f"  {m}: {n}" for m, n in sorted(modules.items())]
+       )
+    mods = {m["name"]: m["summary"] for m in db.get_modules(conn)}
+    lines.append("Modules:")
+    for m, n in sorted(modules.items()):
+        lines.append(f"  {m} ({n} files): {(mods.get(m) or 'no summary yet')[:150]}")
     if stale:
         lines.append(f"Note: {stale} file summaries are outdated. Call refresh().")
     if recent:
@@ -71,6 +73,9 @@ def get_module(conn, name: str) -> str:
         return f"No match for '{name}'. Available modules: {', '.join(known)}"
 
     lines = [f"Module '{name}': {len(rows)} files. Read only the ones you need."]
+    m = conn.execute("SELECT summary FROM modules WHERE name = ?", (name,)).fetchone()
+    if m:
+        lines.append(f"Module summary: {m['summary']}")
     for r in rows:
         tag = "" if _is_fresh(r) else " (summary outdated)"
         lines.append(f"- {r['path']}{tag}: {r['summary'] or 'no summary yet'}")
@@ -147,6 +152,13 @@ def refresh(conn, root: str, summarize: bool = True, force: bool = False) -> str
         if r["failed"]:
             msg += f", {r['failed']} failed: {r['first_error']}"
         msg += "."
+        mm = summarizer.summarize_modules(conn, force=force)
+        msg += f" Modules rewritten: {len(mm['rewritten'])}"
+        if mm["rewritten"]:
+            msg += " (" + ", ".join(mm["rewritten"]) + ")"
+        if mm["failed"]:
+            msg += f", failed: {mm['failed'][0]}"
+        msg += "."
         p = summarizer.summarize_project(conn, root, force=force)
         if p["status"] == "written":
             msg += f" Project brief rewritten ({p['mode']})."
@@ -157,3 +169,8 @@ def refresh(conn, root: str, summarize: bool = True, force: bool = False) -> str
         else:
             msg += f" Project brief skipped: {p['reason']}."
     return msg
+
+def _clip(text: str, n: int = 160) -> str:
+    if len(text) <= n:
+        return text
+    return text[:n].rsplit(" ", 1)[0] + "…"

@@ -98,8 +98,37 @@ File summaries:
 """
 
 
-def get_client():
-    """Return a Gemini client, or None if no API key is set."""
+def _load_env(root: str | None = None) -> None:
+    """Load <root>/.env into os.environ without overriding existing vars.
+
+    Only reads the file; never prints or logs its contents.
+    """
+    if root is None:
+        root = os.getcwd()
+    env_path = Path(root) / ".env"
+    if not env_path.is_file():
+        return
+    try:
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = value
+    except OSError:
+        pass
+
+
+def get_client(root: str | None = None):
+    """Return a Gemini client, or None if no API key is set.
+
+    Calls _load_env() first so variables from <root>/.env are available,
+    but never overrides a variable already set in the shell.
+    """
+    _load_env(root)
     key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
     if not key:
         return None
@@ -162,18 +191,21 @@ def fallback_summary(path, language, content) -> str:
 
 
 def summarize_stale(conn, root: str, limit: int | None = None,
-                    token_budget: int | None = None) -> dict:
+                    token_budget: int | None = None,
+                    client=None) -> dict:
     """Summarize only the files whose summary is missing or outdated.
 
     `token_budget` caps the estimated tokens spent on file summaries in this
     run; once exhausted, remaining stale files are left for the next refresh.
+    `client` may be injected for testing (defaults to get_client()).
     """
-    client = get_client()
+    if client is None:
+        client = get_client(root)
     stale = db.get_stale_files(conn)
     if limit:
         stale = stale[:limit]
 
-    done = failed = 0
+    done = failed = deferred = 0
     spent = 0
     errors = []
     for row in stale:
@@ -187,8 +219,9 @@ def summarize_stale(conn, root: str, limit: int | None = None,
             path=path, language=language, content=content[:MAX_CHARS])
         prompt_tokens = _count_tokens(prompt)
         if token_budget is not None and spent + prompt_tokens > token_budget:
-            # leave the rest stale for the next run
-            break
+            # leave this and the rest stale for the next run
+            deferred += 1
+            continue
 
         if client:
             db.log_metric(conn, "llm_call", f"file:{path}")
@@ -213,6 +246,7 @@ def summarize_stale(conn, root: str, limit: int | None = None,
         "mode": "gemini" if client else "fallback",
         "first_error": errors[0] if errors else None,
         "tokens_spent": spent,
+        "deferred": deferred,
     }
 
 
@@ -231,13 +265,15 @@ def fallback_project(rows) -> str:
 
 
 def summarize_project(conn, root: str, force: bool = False,
-                      token_budget: int | None = None) -> dict:
+                      token_budget: int | None = None,
+                      client=None) -> dict:
     """Write ONE project brief from the module summaries. Reads no source files."""
     rows = db.get_modules(conn)
     if not rows:
         return {"status": "skipped", "reason": "no module summaries yet"}
 
-    client = get_client()
+    if client is None:
+        client = get_client(root)
     mode = "gemini" if client else "fallback"
     h = hashlib.sha256()
     for r in rows:
@@ -297,13 +333,17 @@ def fallback_module(rows) -> str:
     return "Files: " + ", ".join(names) + "."
 
 
-def summarize_modules(conn, force: bool = False,
-                      token_budget: int | None = None) -> dict:
+def summarize_modules(conn, root: str, force: bool = False,
+                      token_budget: int | None = None,
+                      client=None) -> dict:
     """Rewrite a module summary ONLY if one of its file summaries changed.
 
     `token_budget` caps the estimated tokens spent on module summaries in this
     run; once exhausted, remaining modules are left for the next refresh.
+    `client` may be injected for testing (defaults to get_client()).
     """
+    if client is None:
+        client = get_client(root)
     rows = conn.execute(
         "SELECT path, summary FROM files WHERE summary IS NOT NULL ORDER BY path"
     ).fetchall()
@@ -311,10 +351,10 @@ def summarize_modules(conn, force: bool = False,
     for r in rows:
         groups.setdefault(_module_of(r["path"]), []).append(r)
 
-    client = get_client()
     mode = "gemini" if client else "fallback"
     rewritten, failed = [], []
     spent = 0
+    deferred = 0
 
     for name, members in groups.items():
         basis = _basis(members)
@@ -329,12 +369,14 @@ def summarize_modules(conn, force: bool = False,
         prompt = MODULE_PROMPT.format(name=name, digest=digest[:MAX_DIGEST])
         prompt_tokens = _count_tokens(prompt)
         if token_budget is not None and spent + prompt_tokens > token_budget:
-            break  # leave remaining modules for the next run
+            deferred += 1
+            continue  # leave this and remaining modules for the next run
 
         if client:
             db.log_metric(conn, "llm_call", f"module:{name}")
             try:
-                text = _generate(client, prompt, conn=conn, label=f"module:{name}")
+                text = _generate(client, prompt, conn=conn,
+                                 label=f"module:{name}")
             except Exception as e:
                 db.log_metric(conn, "llm_call_failed", f"module:{name}")
                 failed.append(f"{name}: {type(e).__name__}")
@@ -350,4 +392,5 @@ def summarize_modules(conn, force: bool = False,
 
     removed = db.delete_modules_except(conn, set(groups))
     return {"rewritten": rewritten, "failed": failed,
-            "removed": removed, "mode": mode, "tokens_spent": spent}
+            "removed": removed, "mode": mode, "tokens_spent": spent,
+            "deferred": deferred}

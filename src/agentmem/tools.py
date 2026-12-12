@@ -189,14 +189,18 @@ def refresh(conn, root: str, summarize: bool = True, force: bool = False,
         msg += f" Summaries: {r['summarized']} written ({r['mode']})"
         if r.get("tokens_spent"):
             msg += f" (~{r['tokens_spent']} tok)"
+        if r.get("deferred"):
+            msg += f". Budget reached: {r['deferred']} files deferred. Run refresh again."
         if r["failed"]:
             msg += f", {r['failed']} failed: {r['first_error']}"
         msg += "."
-        mm = summarizer.summarize_modules(conn, force=force,
+        mm = summarizer.summarize_modules(conn, root, force=force,
                                           token_budget=module_budget)
         msg += f" Modules rewritten: {len(mm['rewritten'])}"
         if mm.get("tokens_spent"):
             msg += f" (~{mm['tokens_spent']} tok)"
+        if mm.get("deferred"):
+            msg += f". Budget reached: {mm['deferred']} modules deferred. Run refresh again."
         if mm["rewritten"]:
             msg += " (" + ", ".join(mm["rewritten"]) + ")"
         if mm["failed"]:

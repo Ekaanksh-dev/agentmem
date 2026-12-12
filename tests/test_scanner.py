@@ -156,6 +156,51 @@ def test_detect_language():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def test_secret_files_are_skipped():
+    """Secret files (by name or content) never enter the DB."""
+    import shutil
+    from agentmem import scanner, db
+
+    root = Path(tempfile.mkdtemp())
+    conn = db.connect(root)
+    try:
+        # A normal file
+        (root / "normal.py").write_text("x = 1\n")
+        # A .env file by name
+        (root / ".env").write_text('API_KEY="sk-secret123"\n')
+        # A .pem file by name
+        (root / "id_rsa").write_text("-----BEGIN PRIVATE KEY-----\nfake\n")
+        # A file whose content matches the secret pattern
+        (root / "config.py").write_text('API_KEY = "sk-1234567890abcdef"\n')
+
+        found = scanner.scan_project(str(root))
+        paths = {f["path"] for f in found}
+        assert "normal.py" in paths
+        assert ".env" not in paths
+        assert "id_rsa" not in paths
+        assert "config.py" not in paths
+
+        # Sync to DB and confirm nothing leaked
+        result = scanner.sync(conn, str(root))
+        all_files = db.get_all_hashes(conn)
+        assert ".env" not in all_files
+        assert "id_rsa" not in all_files
+        assert "config.py" not in all_files
+        assert "normal.py" in all_files
+
+        # Content of secret files never reaches the DB
+        db_path = Path(root) / ".agentmem" / "project.db"
+        if db_path.exists():
+            count = 0
+            with open(db_path, "rb") as f:
+                data = f.read()
+                count = data.count(b"AIza")
+            assert count == 0, f"found {count} occurrences of AIza in DB"
+    finally:
+        conn.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
 if __name__ == "__main__":
     import traceback
 

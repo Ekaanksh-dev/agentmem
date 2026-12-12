@@ -1,5 +1,6 @@
 import hashlib
 import os
+import re
 from pathlib import Path
 
 from . import db
@@ -14,6 +15,35 @@ IGNORE_FILES = {".gitignore", "package-lock.json", "yarn.lock", "poetry.lock",
                 "CLAUDE.md", "AGENTS.md", "CLAUDE.md.off"}
 
 MAX_FILE_SIZE = 1_000_000  # skip files over ~1 MB
+
+# Filename patterns whose files are never summarized or stored in the DB.
+SECRET_NAME_PREFIXES = (".env", "id_rsa")
+SECRET_NAME_SUFFIXES = (".pem", ".key")
+
+SECRET_CONTENT_RE = re.compile(
+    r"(?i)(api[_-]?key|secret|token|password)\s*[=:]\s*\S{12,}")
+
+
+def is_secret_file(path: Path) -> bool:
+    """Return True if a file looks like it contains secrets.
+
+    Checks both the filename (e.g. .env*, *.pem, *.key, id_rsa*) and the
+    first 4 KB of content for key=secret patterns. Never reads more than
+    4 KB and never logs the content.
+    """
+    name = path.name
+    if any(name.startswith(p) for p in SECRET_NAME_PREFIXES):
+        return True
+    if any(name.endswith(s) for s in SECRET_NAME_SUFFIXES):
+        return True
+    try:
+        with open(path, "rb") as f:
+            head = f.read(4096)
+        if SECRET_CONTENT_RE.search(head.decode("utf-8", errors="replace")):
+            return True
+    except OSError:
+        pass
+    return False
 
 LANGUAGES = {
     ".py": "python", ".js": "javascript", ".ts": "typescript",
@@ -56,9 +86,11 @@ def scan_project(root: str) -> list[dict]:
                if d not in IGNORE_DIRS and not d.endswith(".egg-info")]
         
         for name in filenames:
-            if name in IGNORE_FILES or name == ".env" or name.startswith(".env."):
+            if name in IGNORE_FILES:
                 continue
             full = Path(dirpath) / name
+            if is_secret_file(full):
+                continue
             try:
                 size = full.stat().st_size
                 if size == 0 or size > MAX_FILE_SIZE:

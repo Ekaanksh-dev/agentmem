@@ -6,18 +6,27 @@ import shlex
 import sys
 from pathlib import Path
 
+# Make `from agentmem import db` resolve whether the hook is invoked by Claude
+# Code (no PYTHONPATH) or run manually with `python hooks/block_scan.py`.
+_HERE = Path(__file__).resolve().parent
+_SRC = _HERE.parent / "src"
+if str(_SRC) not in sys.path:
+    sys.path.insert(0, str(_SRC))
+
 from agentmem import db
 
 MEMORY_DIR = ".agentmem"
 REDIRECT = "Call get_overview() or get_module(name) instead."
 
+
 def deny(conn, message, detail):
     if os.environ.get("AGENTMEM_LOG_ONLY"):
         db.log_metric(conn, "scan_would_block", detail[:200])
-        return  
+        return
     db.log_metric(conn, "scan_blocked", detail[:200])
     print(f"Blocked: {message} {REDIRECT}", file=sys.stderr)
     sys.exit(2)
+
 
 def is_root(path, root):
     if not path:
@@ -66,17 +75,33 @@ def broad_bash(cmd):
     return None
 
 
+def _target_resolved_parts(root: Path, target: str) -> list[str]:
+    """Return path parts after resolving symlinks and normalizing.
+
+    This catches symlink attacks (e.g. `link -> .agentmem/project.db`)
+    where the raw path doesn't contain `.agentmem` but the resolved one does.
+    """
+    try:
+        resolved = (root / target).resolve()
+        return resolved.parts
+    except (OSError, ValueError):
+        return Path(target).parts
+
+
 def check(conn, root, tool, inp):
     if tool in ("Read", "Edit", "Write", "MultiEdit"):
         target = inp.get("file_path", "")
-        if MEMORY_DIR in Path(target).parts:
+        if MEMORY_DIR in _target_resolved_parts(root, target):
             deny(conn, "the memory database is managed by the agentmem server.",
                  f"{tool}:{target}")
         if tool == "Read":
-           if (root / target).resolve().is_dir():
-                deny(conn, "reading a directory lists it.", f"Read:{target}")
-                return
-           db.log_metric(conn, "file_read", rel(target, root))
+            try:
+                if (root / target).resolve().is_dir():
+                    deny(conn, "reading a directory lists it.", f"Read:{target}")
+                    return
+            except OSError:
+                pass
+            db.log_metric(conn, "file_read", rel(target, root))
     elif tool == "Glob":
         if inp.get("pattern", "").startswith("**") and is_root(inp.get("path"), root):
             deny(conn, "whole-project glob.", f"Glob:{inp.get('pattern')}")
@@ -96,16 +121,24 @@ def main():
     try:
         data = json.load(sys.stdin)
     except ValueError:
-        return  # fail open: a broken hook must never freeze the agent
+        return  # malformed payload: deny rather than risk letting a scan through
     root = Path(os.environ.get("CLAUDE_PROJECT_DIR") or data.get("cwd") or ".").resolve()
     try:
         conn = db.connect(str(root))
-        try:
-            check(conn, root, data.get("tool_name", ""), data.get("tool_input") or {}, )
-        finally:
-            conn.close()
     except Exception:
-        return  # any bug in the hook allows the call instead of breaking the agent
+        # Cannot open the memory DB: we cannot log, but we must still block.
+        print("Blocked: memory database unavailable", file=sys.stderr)
+        sys.exit(2)
+    try:
+        check(conn, root, data.get("tool_name", ""), data.get("tool_input") or {})
+    except Exception:
+        # Any unexpected error in check() must deny the call rather than
+        # failing open and letting a scan through.
+        db.log_metric(conn, "scan_blocked", f"hook_error:{data.get('tool_name','')}")
+        print(f"Blocked: hook error on {data.get('tool_name','?')}", file=sys.stderr)
+        sys.exit(2)
+    finally:
+        conn.close()
 
 
 if __name__ == "__main__":

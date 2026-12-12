@@ -59,11 +59,16 @@ def record_change(file: str, summary: str, reason: str = "",
 
 
 @mcp.tool()
-def refresh() -> str:
-    """Re-scan the project and re-summarize only files that changed."""
+def refresh(max_tokens: int | None = None) -> str:
+    """Re-scan the project and re-summarize only files that changed.
+
+    max_tokens: optional cap on estimated tokens spent on summarization this
+    run. Once the budget is exhausted, remaining work is deferred to the next
+    refresh call.
+    """
     conn = _conn()
     try:
-        return tools.refresh(conn, ROOT)
+        return tools.refresh(conn, ROOT, max_tokens=max_tokens)
     finally:
         conn.close()
 

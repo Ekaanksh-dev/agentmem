@@ -4,6 +4,9 @@ from pathlib import Path
 
 from . import db, scanner, summarizer
 
+MAX_MODULES_IN_OVERVIEW = 30  # cap modules listed so the brief stays small
+MAX_FILES_PER_MODULE = 6  # cap file names listed per module
+
 
 def _module_of(path: str) -> str:
     """A module is simply the folder a file lives in."""
@@ -40,9 +43,23 @@ def get_overview(conn) -> str:
         + ", ".join(f"{l} ({n})" for l, n in langs.most_common(5)),
        )
     mods = {m["name"]: m["summary"] for m in db.get_modules(conn)}
+    by_mod = {}
+    for f in files:
+        by_mod.setdefault(_module_of(f["path"]), []).append(f["path"].rpartition("/")[2])
     lines.append("Modules:")
-    for m, n in sorted(modules.items()):
-        lines.append(f"  {m} ({n} files): {(mods.get(m) or 'no summary yet')[:150]}")
+    for i, (m, n) in enumerate(sorted(modules.items())):
+        if i >= MAX_MODULES_IN_OVERVIEW:
+            remaining_mods = len(modules) - MAX_MODULES_IN_OVERVIEW
+            remaining_files = sum(
+                cnt for mod, cnt in modules.items()
+                if sorted(modules).index(mod) >= MAX_MODULES_IN_OVERVIEW
+            )
+            lines.append(
+                f"  …and {remaining_mods} more module(s) ({remaining_files} file(s))."
+            )
+            break
+        names = ", ".join(sorted(by_mod[m])[:MAX_FILES_PER_MODULE])
+        lines.append(f"  {m} [{names}]: {_clip(mods.get(m) or 'no summary yet')}")
     if stale:
         lines.append(f"Note: {stale} file summaries are outdated. Call refresh().")
     if recent:
@@ -140,26 +157,53 @@ def record_change(conn, root: str, file: str, summary: str,
                    scanner.detect_language(full), full.stat().st_size)
     return f"Recorded change to {rel}."
 
-def refresh(conn, root: str, summarize: bool = True, force: bool = False) -> str:
-    """Re-scan, re-summarize only changed files, then update the brief if needed."""
+def refresh(conn, root: str, summarize: bool = True, force: bool = False,
+            limit: int | None = None,
+            max_tokens: int | None = None) -> str:
+    """Re-scan, re-summarize only changed files, then update the brief if needed.
+
+    `limit` caps how many stale file summaries get written in this run — use it
+    on big projects so a single refresh cannot burn an unbounded number of LLM
+    calls (and tokens).
+
+    `max_tokens` caps the estimated tokens spent on LLM summarization in this
+    run (default: summarizer.DEFAULT_MAX_TOKENS_PER_REFRESH). The budget is
+    split between file summaries, module summaries, and the project brief.
+    Once exhausted, remaining work is left for the next refresh.
+    """
     db.log_metric(conn, "tool_call", "refresh")
     s = scanner.sync(conn, root)
     msg = (f"Scan: {s['added']} added, {s['changed']} changed, "
            f"{s['unchanged']} unchanged, {s['removed']} removed.")
     if summarize:
-        r = summarizer.summarize_stale(conn, root)
+        budget = max_tokens if max_tokens is not None \
+            else summarizer.DEFAULT_MAX_TOKENS_PER_REFRESH
+        file_budget = int(budget * 0.6)
+        module_budget = int(budget * 0.3)
+        project_budget = int(budget * 0.1)
+
+        r = summarizer.summarize_stale(conn, root, limit=limit,
+                                       token_budget=file_budget)
+        if limit:
+            msg += f" (summary limit {limit})"
         msg += f" Summaries: {r['summarized']} written ({r['mode']})"
+        if r.get("tokens_spent"):
+            msg += f" (~{r['tokens_spent']} tok)"
         if r["failed"]:
             msg += f", {r['failed']} failed: {r['first_error']}"
         msg += "."
-        mm = summarizer.summarize_modules(conn, force=force)
+        mm = summarizer.summarize_modules(conn, force=force,
+                                          token_budget=module_budget)
         msg += f" Modules rewritten: {len(mm['rewritten'])}"
+        if mm.get("tokens_spent"):
+            msg += f" (~{mm['tokens_spent']} tok)"
         if mm["rewritten"]:
             msg += " (" + ", ".join(mm["rewritten"]) + ")"
         if mm["failed"]:
             msg += f", failed: {mm['failed'][0]}"
         msg += "."
-        p = summarizer.summarize_project(conn, root, force=force)
+        p = summarizer.summarize_project(conn, root, force=force,
+                                         token_budget=project_budget)
         if p["status"] == "written":
             msg += f" Project brief rewritten ({p['mode']})."
         elif p["status"] == "failed":
@@ -170,7 +214,7 @@ def refresh(conn, root: str, summarize: bool = True, force: bool = False) -> str
             msg += f" Project brief skipped: {p['reason']}."
     return msg
 
-def _clip(text: str, n: int = 160) -> str:
+def _clip(text: str, n: int = 100) -> str:
     if len(text) <= n:
         return text
     return text[:n].rsplit(" ", 1)[0] + "…"

@@ -3,6 +3,7 @@ import hashlib
 import os
 import re
 import time
+import warnings
 from pathlib import Path
 
 from . import db
@@ -10,6 +11,64 @@ from . import db
 MODEL = os.environ.get("AGENTMEM_MODEL", "gemini-3.5-flash-lite")
 MAX_CHARS = 12000   # only send the first ~12k characters of a file to the LLM
 MAX_DIGEST = 30000  # cap on how much summary text goes into the brief prompt
+DEFAULT_MAX_TOKENS_PER_REFRESH = 40000  # safety cap on tokens spent per refresh run
+
+# Real token counting via Gemini's local tokenizer (no API call needed).
+# Models not supported by the local tokenizer map to the closest supported variant.
+_TOKENIZER_MODEL_MAP: dict[str, str] = {
+    "gemini-3.5-flash-lite": "gemini-2.5-flash-lite",
+    "gemini-3.5-flash": "gemini-3.5-flash",
+    "gemini-3.1-flash-lite": "gemini-2.5-flash-lite",
+    "gemini-1.5-flash": "gemini-2.5-flash",
+    "gemini-1.5-pro": "gemini-2.5-pro",
+    "gemini-pro": "gemini-2.5-pro",
+}
+_TOKENIZER_CACHE: dict = {}
+
+
+def _resolve_tokenizer_model(model_name: str | None = None) -> str:
+    """Map a model name to the closest one supported by the local tokenizer."""
+    name = model_name or MODEL
+    return _TOKENIZER_MODEL_MAP.get(name, name)
+
+
+def _get_tokenizer(model_name: str | None = None):
+    """Return a cached LocalTokenizer for the given model, or None if unavailable."""
+    name = _resolve_tokenizer_model(model_name)
+    if name in _TOKENIZER_CACHE:
+        return _TOKENIZER_CACHE[name]
+    try:
+        from google.genai import local_tokenizer
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tok = local_tokenizer.LocalTokenizer(model_name=name)
+        _TOKENIZER_CACHE[name] = tok
+        return tok
+    except Exception:
+        _TOKENIZER_CACHE[name] = None
+        return None
+
+
+def _count_tokens(text: str, model_name: str | None = None) -> int:
+    """Count tokens using Gemini's local tokenizer when available.
+
+    Falls back to a character-based estimate (~4 chars/token) if the tokenizer
+    can't be loaded (e.g. missing model data or import error).
+    Always returns at least 1 for non-empty text.
+    """
+    if not text:
+        return 0
+    tok = _get_tokenizer(model_name)
+    if tok is not None:
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                result = tok.count_tokens(text)
+            return max(1, int(result.total_tokens))
+        except Exception:
+            pass
+    # Fallback estimate.
+    return max(1, len(text) // 4)
 
 PROMPT = """You are documenting a codebase for another AI agent.
 Write a summary of this file in 1-2 sentences (max 40 words).
@@ -48,11 +107,18 @@ def get_client():
     return genai.Client(api_key=key)
 
 
-def _generate(client, prompt: str) -> str:
-    """Call Gemini, retrying on rate limits (429) and overload (503)."""
+def _generate(client, prompt: str, conn=None, label: str = "") -> str:
+    """Call Gemini, retrying on rate limits (429) and overload (503).
+
+    Logs an `llm_tokens` metric with the real token count of the prompt so
+    token spend is visible via `agentmem stats`.
+    """
+    tokens = _count_tokens(prompt)
     for attempt in range(4):
         try:
             response = client.models.generate_content(model=MODEL, contents=prompt)
+            if conn is not None:
+                db.log_metric(conn, "llm_tokens", f"{label}:{tokens}")
             return response.text.strip()
         except Exception as e:
             msg = str(e)
@@ -64,9 +130,10 @@ def _generate(client, prompt: str) -> str:
             time.sleep(min(wait, 60))
 
 
-def llm_summary(client, path, language, content) -> str:
-    return _generate(client, PROMPT.format(
-        path=path, language=language, content=content[:MAX_CHARS]))
+def llm_summary(client, path, language, content, conn=None) -> str:
+    prompt = PROMPT.format(
+        path=path, language=language, content=content[:MAX_CHARS])
+    return _generate(client, prompt, conn=conn, label=f"file:{path}")
 
 
 def fallback_summary(path, language, content) -> str:
@@ -94,14 +161,20 @@ def fallback_summary(path, language, content) -> str:
     return f"{language} file. Starts with: {preview}" if preview else f"Empty {language} file."
 
 
-def summarize_stale(conn, root: str, limit: int | None = None) -> dict:
-    """Summarize only the files whose summary is missing or outdated."""
+def summarize_stale(conn, root: str, limit: int | None = None,
+                    token_budget: int | None = None) -> dict:
+    """Summarize only the files whose summary is missing or outdated.
+
+    `token_budget` caps the estimated tokens spent on file summaries in this
+    run; once exhausted, remaining stale files are left for the next refresh.
+    """
     client = get_client()
     stale = db.get_stale_files(conn)
     if limit:
         stale = stale[:limit]
 
     done = failed = 0
+    spent = 0
     errors = []
     for row in stale:
         path, language = row["path"], row["language"]
@@ -110,10 +183,20 @@ def summarize_stale(conn, root: str, limit: int | None = None) -> dict:
         except OSError:
             continue
 
+        prompt = PROMPT.format(
+            path=path, language=language, content=content[:MAX_CHARS])
+        prompt_tokens = _count_tokens(prompt)
+        if token_budget is not None and spent + prompt_tokens > token_budget:
+            # leave the rest stale for the next run
+            break
+
         if client:
+            db.log_metric(conn, "llm_call", f"file:{path}")
             try:
-                summary = llm_summary(client, path, language, content)
+                summary = llm_summary(client, path, language, content,
+                                      conn=conn)
             except Exception as e:
+                db.log_metric(conn, "llm_call_failed", f"file:{path}")
                 failed += 1
                 errors.append(f"{path}: {type(e).__name__}: {e}")
                 continue  # leave it stale so the next run retries it
@@ -121,6 +204,7 @@ def summarize_stale(conn, root: str, limit: int | None = None) -> dict:
             summary = fallback_summary(path, language, content)
 
         db.set_summary(conn, path, summary)
+        spent += prompt_tokens
         done += 1
 
     return {
@@ -128,6 +212,7 @@ def summarize_stale(conn, root: str, limit: int | None = None) -> dict:
         "failed": failed,
         "mode": "gemini" if client else "fallback",
         "first_error": errors[0] if errors else None,
+        "tokens_spent": spent,
     }
 
 
@@ -145,7 +230,8 @@ def fallback_project(rows) -> str:
     return " ".join(parts)
 
 
-def summarize_project(conn, root: str, force: bool = False) -> dict:
+def summarize_project(conn, root: str, force: bool = False,
+                      token_budget: int | None = None) -> dict:
     """Write ONE project brief from the module summaries. Reads no source files."""
     rows = db.get_modules(conn)
     if not rows:
@@ -170,10 +256,17 @@ def summarize_project(conn, root: str, force: bool = False) -> dict:
     name = Path(root).resolve().name
     if client:
         digest = "\n".join(f"{r['name']}: {r['summary']}" for r in rows)
+        prompt = PROJECT_PROMPT.format(
+            name=name, digest=digest[:MAX_DIGEST])
+        prompt_tokens = _count_tokens(prompt)
+        if token_budget is not None and prompt_tokens > token_budget:
+            return {"status": "skipped",
+                    "reason": "project brief exceeds token budget"}
+        db.log_metric(conn, "llm_call", "project")
         try:
-            text = _generate(client, PROJECT_PROMPT.format(
-                name=name, digest=digest[:MAX_DIGEST]))
+            text = _generate(client, prompt, conn=conn, label="project")
         except Exception as e:
+            db.log_metric(conn, "llm_call_failed", "project")
             return {"status": "failed", "error": f"{type(e).__name__}: {e}"}
     else:
         text = fallback_project(rows)
@@ -204,8 +297,13 @@ def fallback_module(rows) -> str:
     return "Files: " + ", ".join(names) + "."
 
 
-def summarize_modules(conn, force: bool = False) -> dict:
-    """Rewrite a module summary ONLY if one of its file summaries changed."""
+def summarize_modules(conn, force: bool = False,
+                      token_budget: int | None = None) -> dict:
+    """Rewrite a module summary ONLY if one of its file summaries changed.
+
+    `token_budget` caps the estimated tokens spent on module summaries in this
+    run; once exhausted, remaining modules are left for the next refresh.
+    """
     rows = conn.execute(
         "SELECT path, summary FROM files WHERE summary IS NOT NULL ORDER BY path"
     ).fetchall()
@@ -216,6 +314,7 @@ def summarize_modules(conn, force: bool = False) -> dict:
     client = get_client()
     mode = "gemini" if client else "fallback"
     rewritten, failed = [], []
+    spent = 0
 
     for name, members in groups.items():
         basis = _basis(members)
@@ -226,17 +325,24 @@ def summarize_modules(conn, force: bool = False) -> dict:
         if not force and same and old_mode == mode:
             continue  # nothing changed in this module: no LLM call
 
+        digest = "\n".join(f"{r['path']}: {r['summary'][:200]}" for r in members)
+        prompt = MODULE_PROMPT.format(name=name, digest=digest[:MAX_DIGEST])
+        prompt_tokens = _count_tokens(prompt)
+        if token_budget is not None and spent + prompt_tokens > token_budget:
+            break  # leave remaining modules for the next run
+
         if client:
-            digest = "\n".join(f"{r['path']}: {r['summary'][:200]}" for r in members)
+            db.log_metric(conn, "llm_call", f"module:{name}")
             try:
-                text = _generate(client, MODULE_PROMPT.format(
-                    name=name, digest=digest[:MAX_DIGEST]))
+                text = _generate(client, prompt, conn=conn, label=f"module:{name}")
             except Exception as e:
+                db.log_metric(conn, "llm_call_failed", f"module:{name}")
                 failed.append(f"{name}: {type(e).__name__}")
                 continue  # stays stale, retried on the next run
         else:
             text = fallback_module(members)
 
+        spent += prompt_tokens
         db.set_module(conn, name, text, ",".join(r["path"] for r in members))
         db.set_meta(conn, f"module_basis:{name}", basis)
         db.set_meta(conn, f"module_mode:{name}", mode)
@@ -244,4 +350,4 @@ def summarize_modules(conn, force: bool = False) -> dict:
 
     removed = db.delete_modules_except(conn, set(groups))
     return {"rewritten": rewritten, "failed": failed,
-            "removed": removed, "mode": mode}
+            "removed": removed, "mode": mode, "tokens_spent": spent}

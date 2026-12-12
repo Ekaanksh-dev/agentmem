@@ -1,4 +1,3 @@
-file_read: 1
-tool_call: 2
-distinct files read: 1
-cost: 1.24
+agentmem benchmark results
+Run generated: 2026-12-12
+See benchmark/run_benchmark.py and benchmark/report.py

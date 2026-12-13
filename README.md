@@ -162,7 +162,7 @@ Notes on the table:
 - It is roughly neutral when the target is easy to grep.
 - It helps when the agent would otherwise search: large repos and vague tasks, and the memory is reused across sessions.
 
-###To reproduce the Flask numbers:
+### To reproduce the Flask numbers:
 
 ```bash
 git clone --depth 1 https://github.com/pallets/flask /tmp/flask

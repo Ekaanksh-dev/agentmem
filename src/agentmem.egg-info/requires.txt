@@ -1,4 +1,0 @@
-mcp<2,>=1.2
-google-genai
-sentencepiece
-protobuf

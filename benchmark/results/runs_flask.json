@@ -2,5 +2,7 @@
  {"condition":"baseline", "task":"flask-session-lifetime","input_tokens":122600,"cost_usd":0.54,"files_read":3,"tool_calls":0,"diff_nonempty":true},
  {"condition":"with_tool","task":"flask-session-lifetime","input_tokens":116600,"cost_usd":0.52,"files_read":2,"tool_calls":2,"diff_nonempty":true},
  {"condition":"baseline", "task":"flask-methods-options","input_tokens":598800,"cost_usd":2.62,"files_read":5,"tool_calls":0,"diff_nonempty":true},
- {"condition":"with_tool","task":"flask-methods-options","input_tokens":282800,"cost_usd":1.39,"files_read":3,"tool_calls":2,"diff_nonempty":true}
+ {"condition":"with_tool","task":"flask-methods-options","input_tokens":282800,"cost_usd":1.39,"files_read":3,"tool_calls":2,"diff_nonempty":true},
+ {"condition":"baseline", "task":"flask-methods-options","input_tokens":374700,"cost_usd":1.72,"files_read":3,"tool_calls":0,"diff_nonempty":true},
+ {"condition":"with_tool","task":"flask-methods-options","input_tokens":362200,"cost_usd":1.63,"files_read":3,"tool_calls":1,"diff_nonempty":true}
 ]}

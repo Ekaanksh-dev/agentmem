@@ -73,6 +73,39 @@ finally:
     except OSError:
         pass
 
-print(f"\n{len(CASES) + 1 - failures}/{len(CASES) + 1} hook cases passed")
+def run_hook(tool_input, env_extra=None):
+    env = dict(os.environ)
+    if env_extra:
+        env.update(env_extra)
+    return subprocess.run(
+        [sys.executable, "hooks/block_scan.py"],
+        input=json.dumps({"tool_name": "Read", "tool_input": tool_input,
+                          "cwd": os.getcwd()}),
+        text=True, capture_output=True, env=env,)
+
+# Simulated DB error: make .agentmem read-only so the hook cannot open the
+# database. It must degrade (exit 0 + stderr note), not block everything.
+agentmem_dir = os.path.join(os.getcwd(), ".agentmem")
+try:
+    os.chmod(agentmem_dir, 0o555)
+    p = run_hook({"file_path": "src/agentmem/db.py"})
+    degraded = "agentmem hook degraded:" in p.stderr
+    ok = p.returncode == 0 and degraded
+    failures += 0 if ok else 1
+    print("OK  " if ok else "FAIL", "db_error_degraded",
+          f"rc={p.returncode} degraded={degraded} stderr={p.stderr.strip()!r}")
+finally:
+    os.chmod(agentmem_dir, 0o755)
+
+# Log-only mode: a blocked Read is logged as scan_would_block and exits 0.
+p = run_hook({"file_path": ".agentmem/project.db"},
+             env_extra={"AGENTMEM_LOG_ONLY": "1"})
+ok = p.returncode == 0
+failures += 0 if ok else 1
+print("OK  " if ok else "FAIL", "log_only_blocked_read",
+      f"rc={p.returncode} stderr={p.stderr.strip()!r}")
+
+total = len(CASES) + 3
+print(f"\n{total - failures}/{total} hook cases passed")
 if __name__ == "__main__":
     sys.exit(1 if failures else 0)

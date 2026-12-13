@@ -131,6 +131,61 @@ def test_get_overview_under_module_cap():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def test_no_key_never_overwrites_gemini_summaries():
+    """Build with a fake (Gemini) client, then re-run with no client:
+    existing Gemini summaries must be left untouched."""
+    import shutil
+
+    conn, root = _make_conn_and_files(3)
+    try:
+        client = FakeClient()
+        r = summarizer.summarize_stale(conn, root, client=client)
+        assert r["summarized"] == 3, r
+        before = {
+            row["path"]: row["summary"]
+            for row in conn.execute("SELECT path, summary FROM files").fetchall()
+        }
+
+        # Module summaries and project brief written through the client.
+        mm = summarizer.summarize_modules(conn, root, client=client)
+        assert mm["rewritten"] == ["(root)"], mm
+        old_mode = conn.execute(
+            "SELECT value FROM meta WHERE key = 'module_mode:(root)'"
+        ).fetchone()["value"]
+        assert old_mode == "gemini", old_mode
+        p = summarizer.summarize_project(conn, root, client=client)
+        assert p["status"] == "written", p
+        assert conn.execute(
+            "SELECT value FROM meta WHERE key = 'project_mode'"
+        ).fetchone()["value"] == "gemini"
+        proj_before = conn.execute(
+            "SELECT summary FROM project WHERE id = 1"
+        ).fetchone()["summary"]
+
+        # Make one file stale while keeping its (Gemini-written) summary.
+        db.upsert_file(conn, "file0.py", "new-hash-0", "python", 100)
+
+        # Re-run everything with NO client: nothing Gemini-written may change.
+        r2 = summarizer.summarize_stale(conn, root, client=None)
+        assert r2["summarized"] == 0, r2  # file0 has a summary: skipped
+        file0 = conn.execute(
+            "SELECT summary FROM files WHERE path = 'file0.py'"
+        ).fetchone()["summary"]
+        assert file0 == before["file0.py"], "Gemini summary was overwritten"
+
+        mm2 = summarizer.summarize_modules(conn, root, client=None)
+        assert mm2["rewritten"] == [], mm2
+        p2 = summarizer.summarize_project(conn, root, client=None)
+        assert p2["status"] == "skipped", p2
+        proj_after = conn.execute(
+            "SELECT summary FROM project WHERE id = 1"
+        ).fetchone()["summary"]
+        assert proj_after == proj_before, "Gemini project brief was overwritten"
+    finally:
+        conn.close()
+        shutil.rmtree(root, ignore_errors=True)
+
+
 if __name__ == "__main__":
     import traceback
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

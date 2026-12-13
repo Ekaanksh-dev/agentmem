@@ -13,6 +13,10 @@ MAX_CHARS = 12000   # only send the first ~12k characters of a file to the LLM
 MAX_DIGEST = 30000  # cap on how much summary text goes into the brief prompt
 DEFAULT_MAX_TOKENS_PER_REFRESH = 40000  # safety cap on tokens spent per refresh run
 
+# Real output tokens spent in the current refresh run. Accumulated by _generate
+# and logged once (as "refresh:N") at the end of tools.refresh, then reset to 0.
+TOKENS_USED = 0
+
 # Real token counting via Gemini's local tokenizer (no API call needed).
 # Models not supported by the local tokenizer map to the closest supported variant.
 _TOKENIZER_MODEL_MAP: dict[str, str] = {
@@ -89,6 +93,7 @@ Write at most 200 words as short plain paragraphs, covering:
 - how it is organised (main folders and their roles)
 - entry points and the main flow
 - anything an agent must be careful about
+Only state facts present in the module summaries. Do not invent rules or features.
 No preamble, no markdown headings.
 
 Project: {name}
@@ -148,6 +153,7 @@ def _generate(client, prompt: str, conn=None, label: str = "") -> str:
             response = client.models.generate_content(model=MODEL, contents=prompt)
             if conn is not None:
                 db.log_metric(conn, "llm_tokens", f"{label}:{tokens}")
+            _accumulate_usage(response)
             return response.text.strip()
         except Exception as e:
             msg = str(e)
@@ -157,6 +163,21 @@ def _generate(client, prompt: str, conn=None, label: str = "") -> str:
             m = re.search(r"retry in (\d+)", msg)  # Google says how long to wait
             wait = int(m.group(1)) + 1 if m else 5 * (attempt + 1)
             time.sleep(min(wait, 60))
+
+
+def _accumulate_usage(response) -> None:
+    """Add real output tokens (usage_metadata) to TOKENS_USED.
+
+    Guarded for None: streaming/fallback responses may not carry usage.
+    """
+    global TOKENS_USED
+    usage = getattr(response, "usage_metadata", None)
+    if usage is None:
+        return
+    total = getattr(usage, "total_token_count", None)
+    if total is None:
+        return
+    TOKENS_USED += int(total)
 
 
 def llm_summary(client, path, language, content, conn=None) -> str:
@@ -234,6 +255,11 @@ def summarize_stale(conn, root: str, limit: int | None = None,
                 errors.append(f"{path}: {type(e).__name__}: {e}")
                 continue  # leave it stale so the next run retries it
         else:
+            # No API key: fallback summaries are only written for files with
+            # no summary at all. Never degrade an existing Gemini summary.
+            existing = db.get_file(conn, path)
+            if existing is not None and existing["summary"] is not None:
+                continue  # leave it stale until a real Gemini run rewrites it
             summary = fallback_summary(path, language, content)
 
         db.set_summary(conn, path, summary)

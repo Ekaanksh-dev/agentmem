@@ -47,13 +47,15 @@ def get_changes_since(since: str) -> str:
 
 
 @mcp.tool()
-def record_change(file: str, summary: str, reason: str = "",
-                  session: str = "") -> str:
-    """Call this after EVERY edit. file is a path relative to the project
-    root. summary is one sentence on what changed. reason is why."""
+def record_changes(files: list[str], summary: str, reason: str = "",
+                   session: str = "") -> str:
+    """Call ONCE after all edits. files: paths relative to the project root.
+    summary: one sentence describing the whole change."""
     conn = _conn()
     try:
-        return tools.record_change(conn, ROOT, file, summary, reason, session)
+        return "\n".join(
+            tools.record_change(conn, ROOT, f, summary, reason, session)
+            for f in files)
     finally:
         conn.close()
 

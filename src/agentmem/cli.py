@@ -1,11 +1,16 @@
 import argparse
+import os
 
 from . import db, tools
 
 
 def stats(conn, reset: bool) -> str:
-    lines = [f"{r['event']}: {r['n']}" for r in conn.execute(
-        "SELECT event, COUNT(*) AS n FROM metrics GROUP BY event ORDER BY event")]
+    counts = {r["event"]: r["n"] for r in conn.execute(
+        "SELECT event, COUNT(*) AS n FROM metrics GROUP BY event")}
+    lines = []
+    for event in ("tool_call", "cli_call", "file_read",
+                  "scan_blocked", "scan_would_block"):
+        lines.append(f"{event}: {counts.get(event, 0)}")
     distinct = conn.execute(
         "SELECT COUNT(DISTINCT detail) AS n FROM metrics WHERE event = 'file_read'"
     ).fetchone()["n"]
@@ -42,13 +47,17 @@ def main():
     p.add_argument("--max-tokens", type=int, default=None,
                    help="max estimated tokens to spend on summarization this run")
     args = p.parse_args()
+    # CLI activity (build/show/stats) is logged separately from the MCP
+    # server's tool calls so `agentmem stats` can tell them apart.
+    os.environ["AGENTMEM_SOURCE"] = "cli"
 
     conn = db.connect(args.root)
     if args.command == "build":
         print(tools.refresh(conn, args.root, force=args.force,
                             limit=args.limit, max_tokens=args.max_tokens))
     elif args.command == "show":
-        print(tools.get_overview(conn))
+        print(tools.get_overview(conn, max_tokens=args.max_tokens,
+                                 root=args.root))
     else:
         print(stats(conn, args.reset))
 

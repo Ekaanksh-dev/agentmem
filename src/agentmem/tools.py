@@ -1,3 +1,4 @@
+import os
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -16,9 +17,19 @@ def _module_of(path: str) -> str:
 def _is_fresh(row) -> bool:
     return row["summary_hash"] == row["hash"]
 
-def get_overview(conn) -> str:
-    """The project brief plus a short map. The AI calls this first."""
-    db.log_metric(conn, "tool_call", "get_overview")
+
+def _event() -> str:
+    """Metric event name: manual CLI activity logs "cli_call", the MCP
+    server path logs "tool_call", so `agentmem stats` separates them."""
+    return "cli_call" if os.environ.get("AGENTMEM_SOURCE") == "cli" else "tool_call"
+
+def get_overview(conn, max_tokens: int | None = None, root: str = ".") -> str:
+    """The project brief plus a short map. The AI calls this first.
+
+    `max_tokens` caps the estimated size of the returned text; the least
+    recently changed modules are dropped first.
+    """
+    db.log_metric(conn, _event(), "get_overview")
     files = conn.execute(
         "SELECT path, language, hash, summary, summary_hash FROM files"
     ).fetchall()
@@ -45,21 +56,37 @@ def get_overview(conn) -> str:
     mods = {m["name"]: m["summary"] for m in db.get_modules(conn)}
     by_mod = {}
     for f in files:
-        by_mod.setdefault(_module_of(f["path"]), []).append(f["path"].rpartition("/")[2])
+        by_mod.setdefault(_module_of(f["path"]), []).append(f["path"])
+
+    # One module per line: "  <module> [<up to 6 file names>]: <clipped summary>.
+    # Entries are oldest-first so the budget can drop the least recently
+    # changed modules first.
+    entries = []  # (newest mtime of the module's files, display line)
+    for m in sorted(modules):
+        names = ", ".join(
+            p.rpartition("/")[2] for p in sorted(by_mod[m])[:MAX_FILES_PER_MODULE])
+        entries.append((
+            _module_mtime(root, by_mod[m]),
+            f"  {m} [{names}]: {_clip(mods.get(m) or 'no summary yet')}",
+        ))
+    entries.sort(key=lambda e: e[0])
     lines.append("Modules:")
-    for i, (m, n) in enumerate(sorted(modules.items())):
-        if i >= MAX_MODULES_IN_OVERVIEW:
-            remaining_mods = len(modules) - MAX_MODULES_IN_OVERVIEW
-            remaining_files = sum(
-                cnt for mod, cnt in modules.items()
-                if sorted(modules).index(mod) >= MAX_MODULES_IN_OVERVIEW
-            )
-            lines.append(
-                f"  …and {remaining_mods} more module(s) ({remaining_files} file(s))."
-            )
+
+    omitted = max(0, len(entries) - MAX_MODULES_IN_OVERVIEW)
+    entries = entries[:MAX_MODULES_IN_OVERVIEW]
+
+    # Cap total output at max_tokens: drop least recently changed modules first.
+    kept = list(range(len(entries)))
+    while max_tokens is not None and kept:
+        text = _render_overview(lines, entries, kept, omitted, stale, recent)
+        if summarizer._count_tokens(text) <= max_tokens:
             break
-        names = ", ".join(sorted(by_mod[m])[:MAX_FILES_PER_MODULE])
-        lines.append(f"  {m} [{names}]: {_clip(mods.get(m) or 'no summary yet')}")
+        kept.pop(0)
+        omitted += 1
+
+    lines += [entries[i][1] for i in sorted(kept)]
+    if omitted:
+        lines.append(f"  …and {omitted} more module(s) omitted (token budget).")
     if stale:
         lines.append(f"Note: {stale} file summaries are outdated. Call refresh().")
     if recent:
@@ -70,17 +97,17 @@ def get_overview(conn) -> str:
 
 def get_module(conn, name: str) -> str:
     """Files and summaries for one folder (or one file path)."""
-    db.log_metric(conn, "tool_call", f"get_module:{name}")
+    db.log_metric(conn, _event(), f"get_module:{name}")
     name = name.strip().strip("/")
 
     rows = conn.execute(
-        """SELECT path, summary, hash, summary_hash FROM files
+        """SELECT path, summary, hash, summary_hash,size FROM files
            WHERE path = ? OR path LIKE ? ORDER BY path""",
         (name, name + "/%"),
     ).fetchall()
     if not rows:  # fall back to a loose match
         rows = conn.execute(
-            "SELECT path, summary, hash, summary_hash FROM files "
+            "SELECT path, summary, hash, summary_hash,size FROM files "
             "WHERE lower(path) LIKE ? ORDER BY path",
             (f"%{name.lower()}%",),
         ).fetchall()
@@ -95,7 +122,10 @@ def get_module(conn, name: str) -> str:
         lines.append(f"Module summary: {m['summary']}")
     for r in rows:
         tag = "" if _is_fresh(r) else " (summary outdated)"
-        lines.append(f"- {r['path']}{tag}: {r['summary'] or 'no summary yet'}")
+        tokens = (r["size"] or 0) // 4
+        lines.append(
+            f"- {r['path']} (~{tokens} tokens){tag}: {r['summary'] or 'no summary yet'}"
+        )
 
     paths = [r["path"] for r in rows]
     marks = ",".join("?" * len(paths))
@@ -112,7 +142,7 @@ def get_module(conn, name: str) -> str:
 
 def get_changes_since(conn, since: str) -> str:
     """Changes after a timestamp (ISO) or after the last change of a session."""
-    db.log_metric(conn, "tool_call", f"get_changes_since:{since}")
+    db.log_metric(conn, _event(), f"get_changes_since:{since}")
     try:
         datetime.fromisoformat(since)
         cutoff = since
@@ -137,7 +167,7 @@ def get_changes_since(conn, since: str) -> str:
 def record_change(conn, root: str, file: str, summary: str,
                   reason: str = "", session: str = "") -> str:
     """The AI logs what it edited. This is the ONLY way it writes to memory."""
-    db.log_metric(conn, "tool_call", f"record_change:{file}")
+    db.log_metric(conn, _event(), f"record_change:{file}")
     root_path = Path(root).resolve()
     full = (root_path / file).resolve()
 
@@ -171,7 +201,7 @@ def refresh(conn, root: str, summarize: bool = True, force: bool = False,
     split between file summaries, module summaries, and the project brief.
     Once exhausted, remaining work is left for the next refresh.
     """
-    db.log_metric(conn, "tool_call", "refresh")
+    db.log_metric(conn, _event(), "refresh")
     s = scanner.sync(conn, root)
     msg = (f"Scan: {s['added']} added, {s['changed']} changed, "
            f"{s['unchanged']} unchanged, {s['removed']} removed.")
@@ -216,9 +246,45 @@ def refresh(conn, root: str, summarize: bool = True, force: bool = False,
             msg += " Project brief unchanged."
         else:
             msg += f" Project brief skipped: {p['reason']}."
+        if summarizer.TOKENS_USED > 0:
+            db.log_metric(conn, "llm_tokens", f"refresh:{summarizer.TOKENS_USED}")
+            summarizer.TOKENS_USED = 0
     return msg
 
 def _clip(text: str, n: int = 100) -> str:
+    """Clip at a word boundary, adding "…"; never cut mid-word."""
     if len(text) <= n:
         return text
-    return text[:n].rsplit(" ", 1)[0] + "…"
+    head = text[:n].rsplit(" ", 1)[0]
+    if not head:  # single word longer than n: cut it cleanly
+        return text[:n] + "…"
+    return head + "…"
+
+
+def _module_mtime(root: str, paths: list[str]) -> float:
+    """Newest mtime of the module's files on disk (0 if unreadable)."""
+    recent = 0.0
+    for p in paths:
+        try:
+            recent = max(recent, (Path(root) / p).stat().st_mtime)
+        except OSError:
+            pass
+    return recent
+
+
+def _render_overview(base: list[str], entries, kept: list[int], omitted: int,
+                     stale: int, recent) -> str:
+    """Full overview text for a given set of kept modules (for counting)."""
+    text_lines = list(base)
+    text_lines += [entries[i][1] for i in sorted(kept)]
+    if omitted:
+        text_lines.append(
+            f"  …and {omitted} more module(s) omitted (token budget).")
+    if stale:
+        text_lines.append(f"Note: {stale} file summaries are outdated. Call refresh().")
+    if recent:
+        text_lines.append("Recent changes:")
+        text_lines += [f"  {c['time'][:16]} {c['file']}: {c['summary']}"
+                       for c in recent]
+    text_lines.append("Next step: call get_module(name) for the folder you need.")
+    return "\n".join(text_lines)

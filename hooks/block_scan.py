@@ -18,7 +18,12 @@ _SRC = _HERE.parent / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-from agentmem import db
+# Imported lazily in main() as well so a missing/broken package degrades
+# gracefully instead of crashing every hook call (exit 0 + stderr note).
+try:
+    from agentmem import db
+except Exception:  # pragma: no cover - degraded mode, handled at call time
+    db = None
 
 MEMORY_DIR = ".agentmem"
 REDIRECT = "Call get_overview() or get_module(name) instead."
@@ -112,15 +117,15 @@ def should_deny(tool, inp, root):
     """
     if tool in ("Read", "Edit", "Write", "MultiEdit"):
         target = inp.get("file_path", "")
-        if MEMORY_DIR in target_resolved_parts(root, target):
+        try:
+            resolved = (root / target).resolve()
+        except (OSError, RuntimeError):  # symlink loop etc.: fail closed
+            raise
+        if MEMORY_DIR in resolved.parts:
             return ("the memory database is managed by the agentmem server.",
                     f"{tool}:{target}")
-        if tool == "Read":
-            try:
-                if (root / target).resolve().is_dir():
-                    return ("reading a directory lists it.", f"Read:{target}")
-            except OSError:
-                pass
+        if resolved.is_dir():  # directory listing: block for all write/read tools
+            return (f"reading a directory lists it.", f"{tool}:{target}")
     elif tool == "Glob":
         if inp.get("pattern", "").startswith("**") and is_root(inp.get("path"), root):
             return ("whole-project glob.", f"Glob:{inp.get('pattern')}")
@@ -150,21 +155,40 @@ def main():
     root = Path(os.environ.get("CLAUDE_PROJECT_DIR") or
                 tool_input.get("cwd") or ".").resolve()
 
-    # Compute the verdict first — never depends on the database.
-    denial = should_deny(tool_name, tool_input, root)
-
-    # Open the DB only for logging; conn may be None.
+    # Import + DB errors are degraded-mode, not a reason to block every call.
+    # The import is lazy so a broken/missing agentmem package still lets us
+    # reject garbage stdin (exit 2) before anything else.
     conn = None
+    degraded_reason = None
     try:
+        global db  # rebind so `log()` and the module see the real import
+        from agentmem import db
         conn = db.connect(str(root))
-    except Exception:
-        conn = None
+    except Exception as e:
+        degraded_reason = f"{type(e).__name__}: {e}"
+
+    # Compute the verdict — never depends on the database. An unresolvable
+    # path (symlink loop, ...) fails closed: exit 2.
+    try:
+        denial = should_deny(tool_name, tool_input, root)
+    except (OSError, RuntimeError):
+        print("Blocked: cannot resolve hook input path", file=sys.stderr)
+        sys.exit(2)
+
+    if degraded_reason is not None:
+        # Hook is degraded: allow the call so the agent stays usable, but
+        # say so on stderr exactly once.
+        print(f"agentmem hook degraded: {degraded_reason}", file=sys.stderr)
+        sys.exit(0)
 
     if denial is None:
         # Allow: log the file read if applicable, then exit 0.
         if tool_name == "Read":
             target = tool_input.get("file_path", "")
-            log(conn, "file_read", rel(target, root))
+            try:
+                log(conn, "file_read", rel(target, root))
+            except Exception:
+                pass
         sys.exit(0)
 
     reason, detail = denial

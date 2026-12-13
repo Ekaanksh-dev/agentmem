@@ -112,10 +112,10 @@ The benchmark measures the one-time build cost, the size of one overview compare
 python benchmark/run_benchmark.py --project /path/to/project
 
 # With measured agent runs
-python benchmark/run_benchmark.py --project /path/to/project --runs-file runs.json
+python benchmark/run_benchmark.py --project /path/to/project --runs-file benchmark/results/runs_flask.json
 ```
 
-`runs.json` format (take values from `/cost` and the session transcript):
+`runs_flask.json` format (take values from `/cost` and the session transcript):
 
 ```json
 {"runs": [
@@ -161,6 +161,17 @@ Notes on the table:
 - agentmem does not pay off on small, well-named projects. The agent finds the file directly, and each tool call adds a request.
 - It is roughly neutral when the target is easy to grep.
 - It helps when the agent would otherwise search: large repos and vague tasks, and the memory is reused across sessions.
+
+###To reproduce the Flask numbers:
+
+```bash
+git clone --depth 1 https://github.com/pallets/flask /tmp/flask
+rm -rf /tmp/flask/docs /tmp/flask/examples /tmp/flask/.github
+python benchmark/run_benchmark.py --project /tmp/flask \
+    --runs-file benchmark/results/runs_flask.json     # needs GEMINI_API_KEY
+```
+
+The agent-run rows are the measurements reported above. They are inputs to the script, not something it re-runs.
 
 ## Limitations
 

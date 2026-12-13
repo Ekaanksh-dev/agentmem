@@ -151,6 +151,12 @@ as directional. The stub row used the pre-optimization tool and rules.
 For the stub project: no payback — on small, well-named projects the agent
 already finds files directly, so memory costs more per session than it saves.
 
+The build cost is paid once in Gemini tokens, while per-session savings are
+measured in Claude input tokens, so mixing token counts directly is meaningless —
+only the dollar line (both converted to USD) is valid. Break-even also assumes
+the one-time build cost is paid once and reused across sessions on the same
+project, so "sessions" means sessions on that same project.
+
 No numbers are claimed as universal: run
 `benchmark/run_benchmark.py --runs-file benchmark/results/runs.json` on your
 own project and task to measure your own break-even.
